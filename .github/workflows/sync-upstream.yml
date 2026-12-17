@@ -1,0 +1,76 @@
+name: 跟进上游 main 并留存历史
+
+on:
+  schedule:
+    # GitHub 的定时任务可能延迟或跳过，每次运行都会重新对照两边的实际提交。
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'mycl0203/dsh-infinite-gen-n' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 快进同步，不强制覆盖
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          # 只读取对方仓库的数据，不使用对方仓库的 Actions 或密钥。
+          UPSTREAM_REPO: Minglink/dsh-infinite-gen-n
+          UPSTREAM_BRANCH: main
+          DEST_REPO: ${{ github.repository }}
+          DEST_BRANCH: main
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          read_commit() {
+            local result
+            result="$(gh api "repos/$1/commits/$2" --jq .sha)"
+            if [[ ! "$result" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "读取不到 $1 的 $2 分支。" >&2
+              return 1
+            fi
+            printf '%s\n' "$result"
+          }
+
+          upstream_sha="$(read_commit "$UPSTREAM_REPO" "$UPSTREAM_BRANCH")"
+          fork_sha="$(read_commit "$DEST_REPO" "$DEST_BRANCH")"
+          if [[ "$upstream_sha" == "$fork_sha" ]]; then
+            echo "两边已经一致，不需要更新。"
+            exit 0
+          fi
+
+          relation="$(gh api "repos/$DEST_REPO/compare/$upstream_sha...$fork_sha" --jq '[.status,.ahead_by,.behind_by] | @tsv')"
+          read -r status ahead behind <<< "$relation"
+          if [[ "$status" == identical ]]; then
+            echo "两边已经一致，不需要更新。"
+            exit 0
+          fi
+          # 按 GitHub 的比较结果判断方向，避免把同内容、不同提交号误判为可快进。
+          if [[ "$status" != behind || "$ahead" != 0 ]]; then
+            echo "你的 <$fork_sha> 有上游 <$upstream_sha> 未包含的提交，或无法安全快进。没有覆盖你的分支，请手动合并。"
+            exit 0
+          fi
+          if [[ ! "$behind" =~ ^[0-9]+$ || "$behind" -le 0 ]]; then
+            echo "比较结果无法确认可安全快进，未修改分支；请手动核对。" >&2
+            exit 1
+          fi
+
+          # force 是为了给 GitHub 的分支写入明确指定旧提交；若分支在此期间被改动，这里会失败。
+          if gh repo sync "$DEST_REPO" --branch "$DEST_BRANCH" --source "$UPSTREAM_REPO" --force; then
+            actual_sha="$(read_commit "$DEST_REPO" "$DEST_BRANCH")"
+            if [[ "$actual_sha" != "$upstream_sha" ]]; then
+              echo "同步后尚未指向预期提交（上游可能又更新了），下次运行会继续检查。" >&2
+              exit 1
+            fi
+            echo "已更新 $DEST_BRANCH，提交号：$actual_sha"
+          else
+            echo "本次同步没有完成，请查看 Actions 日志。下一次定时检查会重试。" >&2
+            exit 1
+          fi
